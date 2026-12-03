@@ -1,12 +1,13 @@
 // ==UserScript==
-// @name         Auto Sync Scanner V10 ke QianYi Weigh & Ship (QUEUE V3.0)
+// @name         Auto Sync Scanner V10 ke QianYi Weigh & Ship (ZERO-DELAY V4.0)
 // @namespace    http://tampermonkey.net
-// @version      3.0
-// @description  Sistem antrean FIFO anti-hilang untuk meneruskan seluruh resi VALID ke QianYi WMS
+// @version      4.0
+// @description  Sinkronisasi real-time event-driven (PC Lokal & PDA Cloud) anti-delay & anti-tertimpa
 // @match        *://*.github.io/*
 // @match        *://*.best-inc.com/*
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_addValueChangeListener
 // ==/UserScript==
 
 (function() {
@@ -15,41 +16,37 @@
     const currentUrl = window.location.href;
 
     // =========================================================================
-    // BAGIAN 1: PENGIRIM ANTREAN (MEMBACA SELURUH BARIS BARU TANPA TERTIMPA)
+    // BAGIAN 1: PENGIRIM REAL-TIME DI HALAMAN SCANNER FILTER V10 (GITHUB.IO)
     // =========================================================================
     if (currentUrl.includes('github.io')) {
         const sudahDikirim = new Set();
         let inisialisasiSelesai = false;
+        let counterUnik = 0;
 
         const v10Badge = document.createElement('div');
-        v10Badge.style.cssText = 'position:fixed;bottom:15px;right:15px;background:#16a34a;color:#fff;padding:8px 14px;border-radius:6px;font-size:13px;font-weight:bold;z-index:99999;box-shadow:0 2px 8px rgba(0,0,0,0.3);';
-        v10Badge.innerText = '📦 Antrean V3.0 Siap';
+        v10Badge.style.cssText = 'position:fixed;bottom:15px;right:15px;background:#16a34a;color:#fff;padding:8px 14px;border-radius:6px;font-size:13px;font-weight:bold;z-index:99999;box-shadow:0 2px 8px rgba(0,0,0,0.3);font-family:sans-serif;';
+        v10Badge.innerText = '⚡ Sync V4.0 Zero-Delay Siap';
         document.body.appendChild(v10Badge);
 
-        const tambahKeAntreanWMS = (noResi, keyUnik) => {
-            const rawQueue = GM_getValue('wms_resi_queue', '[]');
-            let queue = [];
-            try { queue = JSON.parse(rawQueue); } catch (e) { queue = []; }
-
-            queue.push({
+        const dorongResiKeWMS = (noResi, keyUnik) => {
+            counterUnik++;
+            // Kirim event instan langsung ke listener di tab WMS (< 1 ms)
+            GM_setValue('wms_instant_trigger', {
+                seq: counterUnik,
                 id: keyUnik,
                 resi: noResi,
                 time: Date.now()
             });
 
-            // Batasi maksimal 100 antrean terakhir agar memori tetap ringan
-            if (queue.length > 100) queue = queue.slice(-100);
-
-            GM_setValue('wms_resi_queue', JSON.stringify(queue));
             v10Badge.style.background = '#2563eb';
-            v10Badge.innerText = '📤 Masuk Antrean: ' + noResi;
+            v10Badge.innerText = '⚡ Terkirim Instan: ' + noResi;
         };
 
-        const pindaiSemuaBarisTabel = () => {
+        const pindaiTabelScan = () => {
             const rows = Array.from(document.querySelectorAll('table tbody tr'));
             if (rows.length === 0) return;
 
-            // Balik urutan (dari bawah ke atas) agar urutan scan masuk sesuai kronologi
+            // Balik urutan agar baris paling bawah (terlama yang baru masuk) diproses lebih dulu
             const barisUrut = rows.reverse();
 
             for (const row of barisUrut) {
@@ -61,52 +58,59 @@
                 const status = cells[2].innerText.trim().toUpperCase();
 
                 if (!noResi || noResi.length < 6) continue;
-                const keyUnik = waktu + '_' + noResi;
 
-                if (sudahDikirim.has(keyUnik)) continue;
-                sudahDikirim.add(keyUnik);
+                // Kunci unik berdasarkan nomor resi agar resi yang sama tidak terkirim dua kali
+                if (sudahDikirim.has(noResi)) continue;
+                sudahDikirim.add(noResi);
 
-                // Jangan kirim ulang data lama yang sudah ada sebelum halaman di-refresh
+                // Abaikan riwayat lama yang sudah tampil sebelum halaman dibuka/di-refresh
                 if (!inisialisasiSelesai) continue;
 
                 if (status.includes('CANCEL') || status.includes('DOUBLE') || status.includes('DUPLIKAT')) {
                     v10Badge.style.background = '#dc2626';
-                    v10Badge.innerText = '⛔ Diblokir: ' + noResi;
+                    v10Badge.innerText = '⛔ Diblokir (' + status + '): ' + noResi;
                     continue;
                 }
 
                 if (status.includes('VALID') || status.includes('OK')) {
-                    tambahKeAntreanWMS(noResi, keyUnik);
+                    dorongResiKeWMS(noResi, waktu + '_' + noResi);
                 }
             }
         };
 
-        // Catat semua baris lama saat halaman pertama dibuka
-        setTimeout(() => {
-            pindaiSemuaBarisTabel();
+        // Inisialisasi awal & pasang pemantau perubahan DOM seketika (tanpa delay)
+        const mulaiPemantauTabel = () => {
+            const tbody = document.querySelector('table tbody');
+            if (!tbody) {
+                setTimeout(mulaiPemantauTabel, 200);
+                return;
+            }
+
+            // Catat semua data lama yang sudah ada di layar saat pertama kali dibuka
+            pindaiTabelScan();
             inisialisasiSelesai = true;
 
-            const tbody = document.querySelector('table tbody');
-            if (tbody) {
-                const observer = new MutationObserver(pindaiSemuaBarisTabel);
-                observer.observe(tbody, { childList: true, subtree: true, characterData: true });
-            }
-        }, 500);
+            // Dengarkan setiap baris baru yang muncul (baik dari scan PC maupun Cloud Sync PDA)
+            const observer = new MutationObserver(() => {
+                pindaiTabelScan();
+            });
+            observer.observe(tbody, { childList: true, subtree: true, characterData: true });
+        };
 
-        setInterval(pindaiSemuaBarisTabel, 60);
+        mulaiPemantauTabel();
     }
 
     // =========================================================================
-    // BAGIAN 2: EKSEKUTOR ANTREAN DI QIANYI WMS (SATU PER SATU ANTI-TERLEWAT)
+    // BAGIAN 2: PENERIMA & EKSEKUTOR INSTAN DI QIANYI WMS (BEST-INC.COM)
     // =========================================================================
     if (currentUrl.includes('best-inc.com')) {
-        const wmsSelesai = new Set();
+        const antreanLokalWMS = [];
+        const sudahMasukWMS = new Set();
         let sedangInput = false;
-        let inisialisasiWMS = false;
 
         const wmsBadge = document.createElement('div');
-        wmsBadge.style.cssText = 'position:fixed;bottom:15px;right:15px;background:#16a34a;color:#fff;padding:8px 14px;border-radius:6px;font-size:13px;font-weight:bold;z-index:99999;box-shadow:0 2px 8px rgba(0,0,0,0.3);';
-        wmsBadge.innerText = '📦 WMS Antrean V3.0 Aktif';
+        wmsBadge.style.cssText = 'position:fixed;bottom:15px;right:15px;background:#16a34a;color:#fff;padding:8px 14px;border-radius:6px;font-size:13px;font-weight:bold;z-index:99999;box-shadow:0 2px 8px rgba(0,0,0,0.3);font-family:sans-serif;';
+        wmsBadge.innerText = '⚡ WMS V4.0 Zero-Delay Aktif';
         document.body.appendChild(wmsBadge);
 
         let cachedInput = null;
@@ -129,40 +133,28 @@
         const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
         const enterOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
 
-        // Tandai antrean lama yang sudah ada sebelum tab WMS di-refresh
-        setTimeout(() => {
-            const rawQueue = GM_getValue('wms_resi_queue', '[]');
-            try {
-                const queue = JSON.parse(rawQueue);
-                queue.forEach(item => wmsSelesai.add(item.id));
-            } catch (e) {}
-            inisialisasiWMS = true;
-        }, 400);
-
-        setInterval(() => {
-            if (!inisialisasiWMS || sedangInput) return;
-
-            const rawQueue = GM_getValue('wms_resi_queue', '[]');
-            let queue = [];
-            try { queue = JSON.parse(rawQueue); } catch (e) { return; }
-
-            // Cari item pertama dalam antrean yang belum diproses oleh WMS
-            const nextItem = queue.find(item => !wmsSelesai.has(item.id));
-            if (!nextItem) return;
+        const prosesAntreanBerikutnya = () => {
+            if (sedangInput || antreanLokalWMS.length === 0) return;
 
             const targetInput = getTargetInput();
             if (!targetInput) {
                 wmsBadge.style.background = '#dc2626';
                 wmsBadge.innerText = '❌ Kotak Tracking# tidak ditemukan!';
+                setTimeout(prosesAntreanBerikutnya, 150);
                 return;
             }
 
-            // Kunci proses sementara agar WMS selesai memproses 1 resi sebelum lanjut ke resi berikutnya
+            // Pastikan kotak input sudah kosong sebelum menembakkan resi berikutnya
+            if (targetInput.value.trim() !== '') {
+                setTimeout(prosesAntreanBerikutnya, 20);
+                return;
+            }
+
             sedangInput = true;
-            wmsSelesai.add(nextItem.id);
+            const item = antreanLokalWMS.shift();
 
             targetInput.focus();
-            nativeSetter.call(targetInput, nextItem.resi);
+            nativeSetter.call(targetInput, item.resi);
             targetInput.dispatchEvent(new Event('input', { bubbles: true }));
             targetInput.dispatchEvent(new Event('change', { bubbles: true }));
 
@@ -170,17 +162,37 @@
             targetInput.dispatchEvent(new KeyboardEvent('keypress', enterOpts));
             targetInput.dispatchEvent(new KeyboardEvent('keyup', enterOpts));
 
-            const sisaAntrean = queue.filter(item => !wmsSelesai.has(item.id)).length;
+            const sisa = antreanLokalWMS.length;
             wmsBadge.style.background = '#16a34a';
-            wmsBadge.innerText = sisaAntrean > 0
-                ? `✅ Masuk: ${nextItem.resi} (Sisa antrean: ${sisaAntrean})`
-                : `✅ Masuk WMS: ${nextItem.resi}`;
+            wmsBadge.innerText = sisa > 0
+                ? `✅ Masuk: ${item.resi} (Antrean: ${sisa})`
+                : `✅ Masuk WMS: ${item.resi}`;
 
-            // Beri jeda 180ms agar QianYi WMS selesai menyimpan & mengosongkan kotak sebelum resi berikutnya masuk
-            setTimeout(() => {
-                sedangInput = false;
-            }, 180);
+            // Smart Watcher: Pantau setiap 15ms kapan kotak dikosongkan oleh WMS (maksimal 250ms)
+            let cekCount = 0;
+            const watcher = setInterval(() => {
+                cekCount++;
+                // Begitu WMS mengosongkan kotak (tanda resi diterima sistem), langsung lanjut tanpa tunggu lama
+                if (targetInput.value.trim() === '' || cekCount >= 16) {
+                    clearInterval(watcher);
+                    sedangInput = false;
+                    if (antreanLokalWMS.length > 0) {
+                        prosesAntreanBerikutnya();
+                    }
+                }
+            }, 15);
+        };
 
-        }, 40);
+        // DENGARKAN EVENT INSTAN DARI TAB GITHUB (< 1 MILIDETIK TANPA POLLING)
+        GM_addValueChangeListener('wms_instant_trigger', (name, oldVal, newVal, remote) => {
+            if (!newVal || !newVal.resi) return;
+
+            // Cegah duplikasi jika resi yang sama masuk dua kali
+            if (sudahMasukWMS.has(newVal.resi)) return;
+            sudahMasukWMS.add(newVal.resi);
+
+            antreanLokalWMS.push(newVal);
+            prosesAntreanBerikutnya();
+        });
     }
 })();
