@@ -3,8 +3,12 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>Scanner Filter V10 - Cloud Sync</title>
+  <title>Scanner Filter V10 - Cloud Sync Zero-Delay</title>
+  <!-- Library SheetJS untuk baca file Excel (.xlsx / .xls) -->
   <script src="https://cloudflare.com"></script>
+  <!-- Library Firebase Realtime Database (Jalur Cepat PDA -> PC < 100ms) -->
+  <script src="https://gstatic.com"></script>
+  <script src="https://gstatic.com"></script>
   <style>
     * { box-sizing: border-box; font-family: Arial, sans-serif; }
     body { margin: 0; padding: 10px; background: #eef1f5; font-size: 14px; }
@@ -97,7 +101,29 @@
 
   <script>
     (function() {
-      var SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwCF9YJ-K5spJo8cLf_OEKwn3MOCRn5XcXziWUP3z6usqxiM3aAGcTJ0tByHI4MurUwog/exec";
+      // =========================================================================
+      // 1. KONFIGURASI FIREBASE (Ganti sesuai Project Settings Firebase Anda)
+      // =========================================================================
+      var firebaseConfig = {
+        apiKey: "ISI_API_KEY_FIREBASE_ANDA",
+        authDomain: "://firebaseapp.com",
+        databaseURL: "https://firebasedatabase.app",
+        projectId: "filter-resi-gudang"
+      };
+
+      var rtdb = null;
+      try {
+        if (firebaseConfig.apiKey !== "ISI_API_KEY_FIREBASE_ANDA") {
+          if (!firebase.apps.length) {
+            firebase.initializeApp(firebaseConfig);
+          }
+          rtdb = firebase.database();
+        }
+      } catch (e) {
+        console.warn("Firebase belum dikonfigurasi, memakai jalur Apps Script.");
+      }
+
+      var SCRIPT_URL = "https://google.com";
 
       var cancelSet = new Set();
       var logs = [];
@@ -106,10 +132,55 @@
       var statusBox = document.getElementById('statusBox');
       var syncBadge = document.getElementById('syncStatus');
       var ctxAudio = null;
-      var lastVal = "";
-      var idleCount = 0;
       var isSending = false;
+      var sesiMulai = Date.now();
 
+      // =========================================================================
+      // 2. JALUR SUPER CEPAT FIREBASE (< 100ms) UNTUK PDA -> LAPTOP -> WMS
+      // =========================================================================
+      function kirimCepatKeFirebase(itemLog) {
+        if (!rtdb) return;
+        rtdb.ref('live_scan_stream').push({
+          waktu: itemLog.waktu,
+          resi: itemLog.resi,
+          kode: itemLog.kode,
+          label: itemLog.label,
+          ts: Date.now()
+        });
+      }
+
+      if (rtdb) {
+        rtdb.ref('live_scan_stream')
+          .orderByChild('ts')
+          .startAt(sesiMulai)
+          .on('child_added', function(snapshot) {
+            var val = snapshot.val();
+            if (!val || !val.resi) return;
+
+            var sudahAda = logs.some(function(l) {
+              return l.resi === val.resi && l.waktu === val.waktu;
+            });
+
+            if (!sudahAda) {
+              logs.unshift({
+                waktu: val.waktu,
+                resi: val.resi,
+                kode: val.kode,
+                label: val.label
+              });
+              renderAll(); // Langsung muncul di tabel laptop -> Tampermonkey langsung tembak ke WMS!
+            }
+
+            // Bersihkan stream lama setelah 15 detik agar database ringan
+            setTimeout(function() {
+              snapshot.ref.remove();
+            }, 15000);
+          });
+      }
+
+      // =========================================================================
+      // 3. JALUR GOOGLE APPS SCRIPT (BACKUP & SINKRONISASI DATA CANCEL)
+      // =========================================================================
       function pushToCloud() {
         isSending = true;
         fetch(SCRIPT_URL, {
@@ -121,9 +192,9 @@
             scanLogs: logs.slice(0, 500)
           })
         }).then(function() {
-          syncBadge.textContent = "🟢 LIVE SYNC AKTIF";
+          syncBadge.textContent = rtdb ? "🟢 LIVE SYNC AKTIF (ZERO-DELAY)" : "🟢 LIVE SYNC AKTIF";
           syncBadge.className = "sync-badge";
-          setTimeout(function() { isSending = false; }, 1500);
+          setTimeout(function() { isSending = false; }, 1000);
         }).catch(function() {
           isSending = false;
         });
@@ -134,300 +205,256 @@
         fetch(SCRIPT_URL)
           .then(function(res) { return res.json(); })
           .then(function(data) {
-            syncBadge.textContent = "🟢 LIVE SYNC AKTIF";
+            syncBadge.textContent = rtdb ? "🟢 LIVE SYNC AKTIF (ZERO-DELAY)" : "🟢 LIVE SYNC AKTIF";
             syncBadge.className = "sync-badge";
             if (data) {
               cancelSet = new Set(data.cancelList || []);
-              logs = data.scanLogs || [];
+              if (!rtdb || logs.length === 0) {
+                logs = data.scanLogs || [];
+              }
             }
             renderAll();
-          })
-          .catch(function() {
-            syncBadge.textContent = "🔴 OFFLINE (Menyambung...)";
-            syncBadge.className = "sync-badge sync-offline";
-          });
-      }
-
-      setInterval(pullFromCloud, 2000);
-
-      function playTone(freq, ms, wave) {
-        try {
-          var AC = window.AudioContext || window.webkitAudioContext;
-          if (!ctxAudio) ctxAudio = new AC();
-          if (ctxAudio.state === 'suspended') ctxAudio.resume();
-          var osc = ctxAudio.createOscillator();
-          var gain = ctxAudio.createGain();
-          osc.type = wave || 'sine';
-          osc.frequency.value = freq;
-          gain.gain.value = 1.0;
-          osc.connect(gain);
-          gain.connect(ctxAudio.destination);
-          osc.start();
-          setTimeout(function() { try { osc.stop(); } catch (e) {} }, ms);
-        } catch (e) {}
-      }
-
-      function speakText(text) {
-        try {
-          if ('speechSynthesis' in window) {
-            window.speechSynthesis.cancel();
-            var u = new SpeechSynthesisUtterance(text);
-            u.lang = 'id-ID';
-            u.rate = 1.0;
-            u.volume = 1.0;
-            window.speechSynthesis.speak(u);
-          }
-        } catch (e) {}
-      }
-
-      function triggerAlert(type) {
-        if (type === 'ok') {
-          playTone(1050, 120, 'sine');
-          if (navigator.vibrate) navigator.vibrate(70);
-        } else if (type === 'cancel') {
-          playTone(220, 400, 'sawtooth');
-          speakText("Paket cancel!");
-          if (navigator.vibrate) navigator.vibrate(700);
-        } else if (type === 'double') {
-          playTone(650, 140, 'square');
-          setTimeout(function() { playTone(650, 140, 'square'); }, 200);
-          speakText("Paket double!");
-          if (navigator.vibrate) navigator.vibrate(300);
-        }
-      }
-
-      function renderAll() {
-        document.getElementById('cListCount').textContent = cancelSet.size;
-        document.getElementById('cValid').textContent = logs.filter(function(x) { return x.kode === 'VALID'; }).length;
-        document.getElementById('cCancel').textContent = logs.filter(function(x) { return x.kode === 'CANCEL'; }).length;
-        document.getElementById('cDouble').textContent = logs.filter(function(x) { return x.kode === 'DOUBLE'; }).length;
-
-        var html = '';
-        var sliceLogs = logs.slice(0, 25);
-        for (var i = 0; i < sliceLogs.length; i++) {
-          var x = sliceLogs.at(i);
-          var bg = x.kode === 'CANCEL' ? '#f8d7da' : (x.kode === 'DOUBLE' ? '#fff3cd' : '#ffffff');
-          html += '<tr style="background:' + bg + '"><td>' + x.waktu + '</td><td><b>' + x.resi + '</b></td><td>' + x.label + '</td></tr>';
-        }
-        document.getElementById('logBody').innerHTML = html;
-      }
-
-      function cekUlangScanSebelumnya() {
-        var pulled = 0;
-        for (var j = 0; j < logs.length; j++) {
-          var item = logs.at(j);
-          if (item.kode === 'VALID' && cancelSet.has(item.resi)) {
-            item.kode = 'CANCEL';
-item.label = 'CANCEL (SUSULAN - TARIK!)';
-pulled++;
-}
-}
-return pulled;
-}
-function processScan(raw) {
-var resi = raw.replace(/[\r\n\t]+/g, '').trim().toUpperCase();
-scanInput.value = '';
-lastVal = '';
-idleCount = 0;
-if (!resi) return;
-var isDouble = logs.some(function(item) {
-return item.resi === resi && item.kode === 'VALID';
+})
+.catch(function() {
+syncBadge.textContent = "🔴 OFFLINE (Menyambung...)";
+syncBadge.className = "sync-badge sync-offline";
 });
-var kode = '';
-var label = '';
-if (cancelSet.has(resi)) {
-kode = 'CANCEL';
-label = 'CANCEL - TARIK PAKET!';
-statusBox.className = 'status cancel';
-statusBox.textContent = '❌ ' + resi + '\nPAKET CANCEL!';
-triggerAlert('cancel');
-} else if (isDouble) {
-kode = 'DOUBLE';
-label = 'DOUBLE SCAN!';
-statusBox.className = 'status double';
-statusBox.textContent = '⚠️ ' + resi + '\nPAKET DOUBLE!';
-triggerAlert('double');
-} else {
-kode = 'VALID';
-label = 'VALID (OK)';
-statusBox.className = 'status ok';
-statusBox.textContent = '✅ ' + resi + ' - VALID';
-triggerAlert('ok');
 }
-var nowStr = new Date().toLocaleTimeString('id-ID', { hour12: false });
-logs.unshift({ waktu: nowStr, resi: resi, kode: kode, label: label });
-renderAll();
-pushToCloud();
-scanInput.focus();
-}
-document.getElementById('excelFileInput').addEventListener('change', function(e) {
-var file = e.target.files.item(0);
-if (!file) return;
-var fileName = file.name.toLowerCase();
-var headerWords = new Set(['NO_RESI', 'NOMOR_RESI', 'NOMOR RESI', 'RESI', 'AWB', 'NO_AWB', 'TRACKING NUMBER', 'TRACKING_NUMBER', 'WAYBILL', 'WAYBILL NO']);
-if (fileName.endsWith('.csv') || fileName.endsWith('.txt')) {
-var textReader = new FileReader();
-textReader.onload = function(evt) {
-var content = evt.target.result || '';
-var tokens = content.split(/[\r\n,;|\t]+/);
-var added = 0;
-for (var i = 0; i < tokens.length; i++) {
-var clean = tokens.at(i).replace(/['"]/g, '').trim().toUpperCase();
-if (clean.length >= 6 && /\d/.test(clean) && !headerWords.has(clean)) {
-cancelSet.add(clean);
-added++;
-}
-}
-var pulled = cekUlangScanSebelumnya();
-renderAll();
-pushToCloud();
-if (pulled > 0) triggerAlert('cancel');
-alert('Berhasil mengirim ' + added + ' resi cancel ke semua PDA!\nPaket terlanjur scan wajib ditarik: ' + pulled + ' paket.');
-e.target.value = '';
-scanInput.focus();
-};
-textReader.readAsText(file);
-return;
-}
-if (typeof XLSX === 'undefined') {
-alert('Modul Excel belum termuat. Gunakan format .CSV atau paste manual.');
-e.target.value = '';
-return;
-}
-var reader = new FileReader();
-reader.onload = function(evt) {
+pullFromCloud();
+setInterval(pullFromCloud, rtdb ? 5000 : 2000);
+// =========================================================================
+// 4. AUDIO & SUARA NOTIFIKASI (VALID, PAKET CANCEL, PAKET DOUBLE)
+// =========================================================================
+function playTone(freq, ms, wave) {
 try {
-var data = new Uint8Array(evt.target.result);
-var workbook = XLSX.read(data, { type: 'array' });
-var firstSheetName = workbook.SheetNames.at(0);
-var firstSheet = workbook.Sheets[firstSheetName];
-var rows = XLSX.utils.sheet_to_json(firstSheet, { header: 1 });
-var added = 0;
-for (var r = 0; r < rows.length; r++) {
-var row = rows.at(r);
-if (!row) continue;
-for (var c = 0; c < row.length; c++) {
-var cell = String(row.at(c) || '').trim().toUpperCase();
-if (cell.length >= 6 && /\d/.test(cell) && !headerWords.has(cell)) {
-cancelSet.add(cell);
-added++;
+var AC = window.AudioContext || window.webkitAudioContext;
+if (!ctxAudio) ctxAudio = new AC();
+if (ctxAudio.state === 'suspended') ctxAudio.resume();
+var osc = ctxAudio.createOscillator();
+var gain = ctxAudio.createGain();
+osc.type = wave || 'sine';
+osc.frequency.value = freq;
+gain.gain.value = 1.0;
+osc.connect(gain);
+gain.connect(ctxAudio.destination);
+osc.start();
+setTimeout(function() { try { osc.stop(); } catch (e) {} }, ms);
+} catch (e) {}
+}
+function speakText(text) {
+try {
+if ('speechSynthesis' in window) {
+window.speechSynthesis.cancel();
+var u = new SpeechSynthesisUtterance(text);
+u.lang = 'id-ID';
+u.rate = 1.05;
+u.volume = 1.0;
+window.speechSynthesis.speak(u);
+}
+} catch (e) {}
+}
+function triggerAlert(type) {
+if (type === 'VALID') {
+playTone(1000, 120, 'sine');
+} else if (type === 'CANCEL') {
+playTone(300, 300, 'sawtooth');
+speakText("Paket Cancel");
+} else if (type === 'DOUBLE') {
+playTone(550, 150, 'square');
+setTimeout(function() { playTone(550, 150, 'square'); }, 180);
+speakText("Paket Double");
 }
 }
+// =========================================================================
+// 5. LOGIKA VALIDASI SCAN RESI (0 MILIDETIK LOKAL)
+// =========================================================================
+function getWaktuSekarang() {
+var now = new Date();
+var jam = String(now.getHours()).padStart(2, '0');
+var mnt = String(now.getMinutes()).padStart(2, '0');
+var dtk = String(now.getSeconds()).padStart(2, '0');
+return jam + "." + mnt + "." + dtk;
 }
-var pulled = cekUlangScanSebelumnya();
-renderAll();
-pushToCloud();
-if (pulled > 0) triggerAlert('cancel');
-alert('Berhasil mengirim ' + added + ' resi cancel dari Excel ke semua PDA!\nPaket terlanjur scan wajib ditarik: ' + pulled + ' paket.');
-} catch (err) {
-alert('Gagal membaca file Excel: ' + err.message);
-}
-e.target.value = '';
-scanInput.focus();
-};
-reader.readAsArrayBuffer(file);
+function prosesScanResi(rawText) {
+var resi = String(rawText || '').trim().toUpperCase().replace(/\s+/g, '');
+if (!resi || resi.length < 5) return;
+var waktu = getWaktuSekarang();
+var kodeStatus = "VALID";
+var labelStatus = "VALID (OK)";
+// Cek 1: Apakah masuk daftar Cancel?
+if (cancelSet.has(resi)) {
+kodeStatus = "CANCEL";
+labelStatus = "PAKET CANCEL!";
+statusBox.className = "status cancel";
+statusBox.textContent = "⛔ " + resi + " - PAKET CANCEL!";
+triggerAlert('CANCEL');
+} else {
+// Cek 2: Apakah sudah pernah di-scan sebelumnya (Double)?
+var pernahValid = logs.some(function(item) {
+return item.resi === resi && item.kode === "VALID";
 });
+if (pernahValid) {
+kodeStatus = "DOUBLE";
+labelStatus = "DOUBLE SCAN!";
+statusBox.className = "status double";
+statusBox.textContent = "⚠️ " + resi + " - DOUBLE SCAN!";
+triggerAlert('DOUBLE');
+} else {
+// Paket Valid
+statusBox.className = "status ok";
+statusBox.textContent = "✅ " + resi + " - VALID";
+triggerAlert('VALID');
+}
+}
+var logBaru = {
+waktu: waktu,
+resi: resi,
+kode: kodeStatus,
+label: labelStatus
+};
+logs.unshift(logBaru);
+renderAll();
+// Kirim instan ke Firebase (< 100ms) agar laptop langsung menembakkan ke WMS
+kirimCepatKeFirebase(logBaru);
+// Simpan ke Google Apps Script di latar belakang
+pushToCloud();
+}
+// Tangkap Enter dari Scanner Hardware / PDA
+scanInput.addEventListener('keydown', function(e) {
+if (e.key === 'Enter' || e.keyCode === 13) {
+e.preventDefault();
+var val = scanInput.value;
+scanInput.value = '';
+prosesScanResi(val);
+}
+});
+// Auto-proses jika scanner PDA tidak mengirim tombol Enter (jeda ketik 80ms)
+var autoScanTimer = null;
+scanInput.addEventListener('input', function() {
+clearTimeout(autoScanTimer);
+if (scanInput.value.trim().length >= 8) {
+autoScanTimer = setTimeout(function() {
+var val = scanInput.value;
+scanInput.value = '';
+prosesScanResi(val);
+}, 80);
+}
+});
+// =========================================================================
+// 6. TAMPILAN STATISTIK, TABEL, EXCEL IMPORT/EXPORT & TOMBOL TEST
+// =========================================================================
+function renderAll() {
+var v = 0, c = 0, d = 0;
+for (var i = 0; i < logs.length; i++) {
+if (logs[i].kode === 'VALID') v++;
+else if (logs[i].kode === 'CANCEL') c++;
+else if (logs[i].kode === 'DOUBLE') d++;
+}
+document.getElementById('cValid').textContent = v;
+document.getElementById('cCancel').textContent = c;
+document.getElementById('cDouble').textContent = d;
+document.getElementById('cListCount').textContent = cancelSet.size;
+var tbody = document.getElementById('logBody');
+var html = '';
+var limit = Math.min(logs.length, 25);
+for (var j = 0; j < limit; j++) {
+var row = logs[j];
+var bg = '';
+if (row.kode === 'CANCEL') bg = 'style="background:#f8d7da;color:#721c24;font-weight:bold;"';
+else if (row.kode === 'DOUBLE') bg = 'style="background:#fff3cd;color:#856404;font-weight:bold;"';
+html += '<tr ' + bg + '>' + row.waktu + '' + row.resi + '' + row.label + '';
+}
+tbody.innerHTML = html;
+}
+// Tombol Tes Suara
 document.getElementById('btnTesOk').onclick = function() {
-statusBox.textContent = 'TES SUARA: VALID';
-triggerAlert('ok');
+var dummy = "TEST" + Math.floor(100000 + Math.random() * 900000);
+prosesScanResi(dummy);
 scanInput.focus();
 };
 document.getElementById('btnTesCancel').onclick = function() {
-statusBox.textContent = 'TES SUARA: PAKET CANCEL!';
-triggerAlert('cancel');
+triggerAlert('CANCEL');
 scanInput.focus();
 };
 document.getElementById('btnTesDouble').onclick = function() {
-statusBox.textContent = 'TES SUARA: PAKET DOUBLE!';
-triggerAlert('double');
+triggerAlert('DOUBLE');
 scanInput.focus();
 };
+// Panel Data Cancel
 document.getElementById('btnToggleCancel').onclick = function() {
 var p = document.getElementById('cancelPanel');
-p.style.display = p.style.display === 'none' ? 'block' : 'none';
-if (p.style.display === 'block') cancelInput.focus();
-else scanInput.focus();
+p.style.display = (p.style.display === 'none') ? 'block' : 'none';
 };
+// Import Excel / CSV
+document.getElementById('excelFileInput').addEventListener('change', function(e) {
+var file = e.target.files[0];
+if (!file) return;
+var reader = new FileReader();
+reader.onload = function(evt) {
+var data = new Uint8Array(evt.target.result);
+var workbook = XLSX.read(data, { type: 'array' });
+var sheet = workbook.Sheets[workbook.SheetNames[0]];
+var rows = XLSX.utils.sheet_to_json(sheet, { header: 1 });
+var extracted = [];
+rows.forEach(function(r) {
+r.forEach(function(cell) {
+var txt = String(cell || '').trim().toUpperCase().replace(/\s+/g, '');
+if (txt.length >= 6 && !txt.includes('RESI') && !txt.includes('TRACKING')) {
+extracted.push(txt);
+}
+});
+});
+cancelInput.value = extracted.join('\n');
+alert("Berhasil membaca " + extracted.length + " nomor resi dari file. Klik 'Simpan & Kirim ke Semua PDA'.");
+};
+reader.readAsArrayBuffer(file);
+});
 document.getElementById('btnSimpanCancel').onclick = function() {
-var lines = cancelInput.value.split(/\r?\n/);
-var added = 0;
-for (var i = 0; i < lines.length; i++) {
-var clean = lines.at(i).trim().toUpperCase();
-if (clean) {
-cancelSet.add(clean);
-added++;
-}
-}
+var lines = cancelInput.value.split(/[\n,;]+/);
+lines.forEach(function(line) {
+var clean = line.trim().toUpperCase().replace(/\s+/g, '');
+if (clean.length >= 5) cancelSet.add(clean);
+});
 cancelInput.value = '';
-var pulled = cekUlangScanSebelumnya();
 renderAll();
 pushToCloud();
-if (pulled > 0) triggerAlert('cancel');
-alert('Berhasil mengirim ' + added + ' resi cancel ke semua PDA!\nPaket terlanjur scan wajib ditarik: ' + pulled + ' paket.');
+alert("Daftar resi cancel berhasil disimpan (" + cancelSet.size + " total resi).");
 scanInput.focus();
 };
 document.getElementById('btnHapusCancel').onclick = function() {
-if (confirm('Kosongkan semua daftar resi cancel di semua PDA?')) {
+if (confirm("Kosongkan semua daftar resi cancel?")) {
 cancelSet.clear();
 renderAll();
 pushToCloud();
-scanInput.focus();
 }
 };
+// Export CSV
+document.getElementById('btnExport').onclick = function() {
+if (logs.length === 0) return alert("Belum ada data scan untuk diexport.");
+var csv = "Waktu,No_Resi,Status\n";
+logs.forEach(function(r) {
+csv += '"' + r.waktu + '","' + r.resi + '","' + r.label + '"\n';
+});
+var blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+var link = document.createElement("a");
+link.href = URL.createObjectURL(blob);
+link.download = "Laporan_Scan_Resi_" + new Date().toISOString().slice(0, 10) + ".csv";
+link.click();
+};
+// Reset Shift
 document.getElementById('btnReset').onclick = function() {
-if (confirm('Hapus semua riwayat scan di semua PDA untuk mulai shift baru?')) {
+if (confirm("Reset semua riwayat scan shift ini?")) {
 logs = [];
 renderAll();
 pushToCloud();
-statusBox.className = 'status ok';
-statusBox.textContent = 'SISTEM V10 AKTIF - SIAP SCAN PAKET';
-scanInput.focus();
 }
 };
-document.getElementById('btnExport').onclick = function() {
-var csv = "No,Waktu,Nomor_Resi,Status\n";
-var rev = logs.slice().reverse();
-for (var i = 0; i < rev.length; i++) {
-var r = rev.at(i);
-csv += (i + 1) + "," + r.waktu + "," + r.resi + ',"' + r.label + '"\n';
-}
-var blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-var a = document.createElement('a');
-a.href = URL.createObjectURL(blob);
-a.download = 'Scan_Resi_Sync_' + new Date().toISOString().slice(0, 10) + '.csv';
-a.click();
-scanInput.focus();
-};
-scanInput.addEventListener('keydown', function(e) {
-if (e.key === 'Enter' || e.keyCode === 13 || e.key === 'Tab') {
-e.preventDefault();
-processScan(scanInput.value);
-}
-});
-setInterval(function() {
-var cur = scanInput.value;
-if (cur.trim().length >= 5) {
-if (cur === lastVal) {
-idleCount++;
-if (idleCount >= 2) {
-processScan(cur);
-}
-} else {
-lastVal = cur;
-idleCount = 0;
-}
-} else {
-lastVal = cur;
-idleCount = 0;
-}
-}, 100);
-document.addEventListener('click', function(e) {
-if (e.target !== cancelInput && e.target.tagName !== 'BUTTON' && e.target.tagName !== 'LABEL' && e.target.tagName !== 'INPUT') {
+// Jaga kursor tetap fokus di kotak scan saat area kosong diklik
+document.body.addEventListener('click', function(e) {
+if (e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA' && e.target.tagName !== 'BUTTON') {
 scanInput.focus();
 }
 });
-pullFromCloud();
-scanInput.focus();
 })();
   </script>
 </body>
