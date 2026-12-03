@@ -4,11 +4,6 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>Scanner Filter V10 - Cloud Sync Zero-Delay</title>
-  <!-- Library SheetJS untuk baca file Excel (.xlsx / .xls) -->
-  <script src="https://cloudflare.com"></script>
-  <!-- Library Firebase Realtime Database (Jalur Cepat PDA -> PC < 100ms) -->
-  <script src="https://gstatic.com"></script>
-  <script src="https://gstatic.com"></script>
   <style>
     * { box-sizing: border-box; font-family: Arial, sans-serif; }
     body { margin: 0; padding: 10px; background: #eef1f5; font-size: 14px; }
@@ -102,7 +97,7 @@
   <script>
     (function() {
       // =========================================================================
-      // 1. KONFIGURASI FIREBASE (Ganti sesuai Project Settings Firebase Anda)
+      // 1. KONFIGURASI FIREBASE (Ganti API Key sesuai Project Settings Anda)
       // =========================================================================
       var firebaseConfig = {
         apiKey: "ISI_API_KEY_FIREBASE_ANDA",
@@ -111,20 +106,9 @@
         projectId: "filter-resi-gudang"
       };
 
-      var rtdb = null;
-      try {
-        if (firebaseConfig.apiKey !== "ISI_API_KEY_FIREBASE_ANDA") {
-          if (!firebase.apps.length) {
-            firebase.initializeApp(firebaseConfig);
-          }
-          rtdb = firebase.database();
-        }
-      } catch (e) {
-        console.warn("Firebase belum dikonfigurasi, memakai jalur Apps Script.");
-      }
-
       var SCRIPT_URL = "https://google.com";
 
+      var rtdb = null;
       var cancelSet = new Set();
       var logs = [];
       var scanInput = document.getElementById('scanInput');
@@ -135,9 +119,76 @@
       var isSending = false;
       var sesiMulai = Date.now();
 
+      // Pemuat library eksternal anti-terpotong saat copy-paste
+      function loadScriptAsync(src, callback) {
+        var s = document.createElement('script');
+        s.src = src;
+        s.onload = callback;
+        s.onerror = function() { console.warn("Gagal memuat: " + src); };
+        document.head.appendChild(s);
+      }
+
+      // Muat SheetJS untuk Excel
+      loadScriptAsync("https://cloudflare.com" + "/ajax/libs/xlsx/0.18.5/xlsx.full.min.js");
+
+      // Muat Firebase SDK secara berurutan agar anti-error
+      loadScriptAsync("https://gstatic.com" + "/firebasejs/8.10.1/firebase-app.js", function() {
+        loadScriptAsync("https://gstatic.com" + "/firebasejs/8.10.1/firebase-database.js", function() {
+          inisialisasiFirebase();
+        });
+      });
+
       // =========================================================================
       // 2. JALUR SUPER CEPAT FIREBASE (< 100ms) UNTUK PDA -> LAPTOP -> WMS
       // =========================================================================
+      function inisialisasiFirebase() {
+        try {
+          if (typeof firebase !== 'undefined' && firebaseConfig.apiKey !== "ISI_API_KEY_FIREBASE_ANDA") {
+            if (!firebase.apps.length) {
+              firebase.initializeApp(firebaseConfig);
+            }
+            rtdb = firebase.database();
+
+            // Pantau status koneksi Firebase langsung
+            rtdb.ref('.info/connected').on('value', function(snap) {
+              if (snap.val() === true) {
+                syncBadge.textContent = "🟢 LIVE SYNC AKTIF (ZERO-DELAY)";
+                syncBadge.className = "sync-badge";
+              }
+            });
+
+            // Dengarkan scan masuk dari PDA secara real-time (< 100ms)
+            rtdb.ref('live_scan_stream')
+              .orderByChild('ts')
+              .startAt(sesiMulai)
+              .on('child_added', function(snapshot) {
+                var val = snapshot.val();
+                if (!val || !val.resi) return;
+
+                var sudahAda = logs.some(function(l) {
+                  return l.resi === val.resi && l.waktu === val.waktu;
+                });
+
+                if (!sudahAda) {
+                  logs.unshift({
+                    waktu: val.waktu,
+                    resi: val.resi,
+                    kode: val.kode,
+                    label: val.label
+                  });
+                  renderAll();
+                }
+
+                setTimeout(function() {
+                  snapshot.ref.remove();
+                }, 15000);
+              });
+          }
+        } catch (e) {
+          console.error("Error inisialisasi Firebase:", e);
+        }
+      }
+
       function kirimCepatKeFirebase(itemLog) {
         if (!rtdb) return;
         rtdb.ref('live_scan_stream').push({
@@ -147,35 +198,6 @@
           label: itemLog.label,
           ts: Date.now()
         });
-      }
-
-      if (rtdb) {
-        rtdb.ref('live_scan_stream')
-          .orderByChild('ts')
-          .startAt(sesiMulai)
-          .on('child_added', function(snapshot) {
-            var val = snapshot.val();
-            if (!val || !val.resi) return;
-
-            var sudahAda = logs.some(function(l) {
-              return l.resi === val.resi && l.waktu === val.waktu;
-            });
-
-            if (!sudahAda) {
-              logs.unshift({
-                waktu: val.waktu,
-                resi: val.resi,
-                kode: val.kode,
-                label: val.label
-              });
-              renderAll(); // Langsung muncul di tabel laptop -> Tampermonkey langsung tembak ke WMS!
-            }
-
-            // Bersihkan stream lama setelah 15 detik agar database ringan
-            setTimeout(function() {
-              snapshot.ref.remove();
-            }, 15000);
-          });
       }
 
       // =========================================================================
@@ -192,36 +214,41 @@
             scanLogs: logs.slice(0, 500)
           })
         }).then(function() {
-          syncBadge.textContent = rtdb ? "🟢 LIVE SYNC AKTIF (ZERO-DELAY)" : "🟢 LIVE SYNC AKTIF";
-          syncBadge.className = "sync-badge";
-          setTimeout(function() { isSending = false; }, 1000);
-        }).catch(function() {
-          isSending = false;
-        });
-      }
-
-      function pullFromCloud() {
-        if (isSending) return;
-        fetch(SCRIPT_URL)
-          .then(function(res) { return res.json(); })
-          .then(function(data) {
-            syncBadge.textContent = rtdb ? "🟢 LIVE SYNC AKTIF (ZERO-DELAY)" : "🟢 LIVE SYNC AKTIF";
-            syncBadge.className = "sync-badge";
-            if (data) {
-              cancelSet = new Set(data.cancelList || []);
-              if (!rtdb || logs.length === 0) {
-                logs = data.scanLogs || [];
-              }
-            }
-            renderAll();
+          if (!rtdb) {
+            syncBadge.textContent = "🟢 LIVE SYNC AKTIF";
+syncBadge.className = "sync-badge";
+}
+setTimeout(function() { isSending = false; }, 1000);
+}).catch(function() {
+isSending = false;
+});
+}
+function pullFromCloud() {
+if (isSending) return;
+fetch(SCRIPT_URL)
+.then(function(res) { return res.json(); })
+.then(function(data) {
+if (!rtdb) {
+syncBadge.textContent = "🟢 LIVE SYNC AKTIF";
+syncBadge.className = "sync-badge";
+}
+if (data) {
+cancelSet = new Set(data.cancelList || []);
+if (!rtdb || logs.length === 0) {
+logs = data.scanLogs || [];
+}
+}
+renderAll();
 })
 .catch(function() {
+if (!rtdb) {
 syncBadge.textContent = "🔴 OFFLINE (Menyambung...)";
 syncBadge.className = "sync-badge sync-offline";
+}
 });
 }
 pullFromCloud();
-setInterval(pullFromCloud, rtdb ? 5000 : 2000);
+setInterval(pullFromCloud, 4000);
 // =========================================================================
 // 4. AUDIO & SUARA NOTIFIKASI (VALID, PAKET CANCEL, PAKET DOUBLE)
 // =========================================================================
@@ -281,7 +308,6 @@ if (!resi || resi.length < 5) return;
 var waktu = getWaktuSekarang();
 var kodeStatus = "VALID";
 var labelStatus = "VALID (OK)";
-// Cek 1: Apakah masuk daftar Cancel?
 if (cancelSet.has(resi)) {
 kodeStatus = "CANCEL";
 labelStatus = "PAKET CANCEL!";
@@ -289,7 +315,6 @@ statusBox.className = "status cancel";
 statusBox.textContent = "⛔ " + resi + " - PAKET CANCEL!";
 triggerAlert('CANCEL');
 } else {
-// Cek 2: Apakah sudah pernah di-scan sebelumnya (Double)?
 var pernahValid = logs.some(function(item) {
 return item.resi === resi && item.kode === "VALID";
 });
@@ -300,7 +325,6 @@ statusBox.className = "status double";
 statusBox.textContent = "⚠️ " + resi + " - DOUBLE SCAN!";
 triggerAlert('DOUBLE');
 } else {
-// Paket Valid
 statusBox.className = "status ok";
 statusBox.textContent = "✅ " + resi + " - VALID";
 triggerAlert('VALID');
@@ -314,12 +338,9 @@ label: labelStatus
 };
 logs.unshift(logBaru);
 renderAll();
-// Kirim instan ke Firebase (< 100ms) agar laptop langsung menembakkan ke WMS
 kirimCepatKeFirebase(logBaru);
-// Simpan ke Google Apps Script di latar belakang
 pushToCloud();
 }
-// Tangkap Enter dari Scanner Hardware / PDA
 scanInput.addEventListener('keydown', function(e) {
 if (e.key === 'Enter' || e.keyCode === 13) {
 e.preventDefault();
@@ -328,7 +349,6 @@ scanInput.value = '';
 prosesScanResi(val);
 }
 });
-// Auto-proses jika scanner PDA tidak mengirim tombol Enter (jeda ketik 80ms)
 var autoScanTimer = null;
 scanInput.addEventListener('input', function() {
 clearTimeout(autoScanTimer);
@@ -366,7 +386,6 @@ html += '<tr ' + bg + '>' + row.waktu + '' + row.resi + '' + row.label + '';
 }
 tbody.innerHTML = html;
 }
-// Tombol Tes Suara
 document.getElementById('btnTesOk').onclick = function() {
 var dummy = "TEST" + Math.floor(100000 + Math.random() * 900000);
 prosesScanResi(dummy);
@@ -380,15 +399,16 @@ document.getElementById('btnTesDouble').onclick = function() {
 triggerAlert('DOUBLE');
 scanInput.focus();
 };
-// Panel Data Cancel
 document.getElementById('btnToggleCancel').onclick = function() {
 var p = document.getElementById('cancelPanel');
 p.style.display = (p.style.display === 'none') ? 'block' : 'none';
 };
-// Import Excel / CSV
 document.getElementById('excelFileInput').addEventListener('change', function(e) {
 var file = e.target.files[0];
 if (!file) return;
+if (typeof XLSX === 'undefined') {
+return alert("Library Excel sedang dimuat, tunggu 2 detik lalu coba lagi.");
+}
 var reader = new FileReader();
 reader.onload = function(evt) {
 var data = new Uint8Array(evt.target.result);
@@ -428,7 +448,6 @@ renderAll();
 pushToCloud();
 }
 };
-// Export CSV
 document.getElementById('btnExport').onclick = function() {
 if (logs.length === 0) return alert("Belum ada data scan untuk diexport.");
 var csv = "Waktu,No_Resi,Status\n";
@@ -441,7 +460,6 @@ link.href = URL.createObjectURL(blob);
 link.download = "Laporan_Scan_Resi_" + new Date().toISOString().slice(0, 10) + ".csv";
 link.click();
 };
-// Reset Shift
 document.getElementById('btnReset').onclick = function() {
 if (confirm("Reset semua riwayat scan shift ini?")) {
 logs = [];
@@ -449,7 +467,6 @@ renderAll();
 pushToCloud();
 }
 };
-// Jaga kursor tetap fokus di kotak scan saat area kosong diklik
 document.body.addEventListener('click', function(e) {
 if (e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA' && e.target.tagName !== 'BUTTON') {
 scanInput.focus();
